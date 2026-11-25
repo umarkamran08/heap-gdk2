@@ -1,8 +1,11 @@
-import { existsSync, mkdirSync, readFileSync, rmSync, unlinkSync } from 'node:fs';
-import { basename, join } from 'node:path';
+import { existsSync, mkdirSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
+import { basename, dirname, isAbsolute, join } from 'node:path';
 import { chromium, type Browser, type BrowserContext, type Page } from 'playwright';
 import { executePageAction } from '../actions';
-import { endTimeline, mark, saveTimeline, setTimelinePage, startTimeline } from './timeline';
+import { spawnSync } from 'node:child_process';
+import { endTimeline, mark, saveTimeline, setTimelinePage, startTimeline, timelineCheckpoints, timelineEvents, timelineMarks } from './timeline';
+import { selectionsFor } from './code-tags';
+import { checkExpectUi, setExpectUi, startUiLog } from './ui-log';
 import { diagnoseError } from './diagnostics';
 import { PROJECT } from '../config/project.config';
 import { SELECTORS } from '../config/selectors.config';
@@ -22,10 +25,12 @@ import {
 } from './failure-evidence';
 import { pickShell, runFailureTerminal } from './failure-terminal';
 import { generateIdeHtml, type IdeTabConfig } from './ide/generator';
-import { closeNotepad, openNotepad, setNotepadClip, typeInNotepad } from './overlays/notepad';
+import { closeNotepad, openNotepad, typeInNotepad } from './overlays/notepad';
+import { loadVoicePlan, voiceGate, voiceHasLine, voiceHoldMs, voiceTail } from './voice';
+import { setFast } from './fast';
 import { humanClick, humanGlide, humanScrollDown, restCursorSomewhere, sleep } from './overlays/cursor';
 import { between, jitter, pause, seedTake } from './overlays/human';
-import { clickTaskbarApp, ensureOverlays, waitForHydration } from './overlays/taskbar';
+import { clickTaskbarApp, ensureOverlays } from './overlays/taskbar';
 import { timeoutsFor } from './timeouts';
 import { docEvidenceFor, highlightDocEvidence, type DocEvidenceItem } from './doc-evidence';
 import { type ActionContext, type PageRecordConfig, type RecorderTimeouts } from './types';
@@ -78,6 +83,25 @@ async function humanScrollCodeViewport(
 }
 
 /** Current scroll offset of the doc page's scroller (or the window). */
+async function waitForDocSettled(page: Page, timeoutMs: number): Promise<boolean> {
+  return page
+    .evaluate(async (timeout) => {
+      // (No named inner functions here: tsx adds a __name helper the page doesn't have.)
+      const sel = 'main, article, #fd-spacious-layout, #nd-docs-layout';
+      const started = Date.now();
+      let last = -1, stableSince = Date.now();
+      while (Date.now() - started < timeout) {
+        await new Promise((r) => setTimeout(r, 200));
+        let now = document.documentElement.scrollHeight;
+        for (const e of Array.from(document.querySelectorAll(sel))) now = Math.max(now, (e as HTMLElement).scrollHeight);
+        if (now !== last) { last = now; stableSince = Date.now(); }
+        else if (Date.now() - stableSince >= 1000 && document.readyState !== 'loading') return true;
+      }
+      return false;
+    }, timeoutMs)
+    .catch(() => false);
+}
+
 async function docScrollTop(page: Page): Promise<number> {
   return page
     .evaluate(() => {
@@ -283,6 +307,23 @@ export interface CliRecordRequest {
   notepad?: { filename: string; body: string; charDelayMs?: number };
 }
 
+/**
+ * The saved video's real length (ffprobe), so no mark lands past its end; undefined when ffprobe is
+ * missing or the container has no duration. Best effort, bounded.
+ */
+function videoDurationS(file: string): number | undefined {
+  try {
+    const r = spawnSync('ffprobe', ['-v', 'error', '-show_entries', 'format=duration', '-of', 'csv=p=0', file], {
+      encoding: 'utf-8',
+      timeout: 15000,
+    });
+    const d = Number.parseFloat(String(r.stdout ?? '').trim());
+    return Number.isFinite(d) && d > 0 ? d : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 /** Thrown to leave a docOnly take early; not an error. */
 class DocOnlyDone extends Error {}
 
@@ -295,6 +336,47 @@ export interface RecordResult {
   /** Browser console errors seen during the take, deduplicated. */
   consoleErrors?: string[];
 }
+
+/** One checkpoint as the probe reports it. */
+export interface ProbeCheck {
+  label: string;
+  expect: string;
+  observed: string | null;
+  ok: boolean;
+}
+
+/** What a fast (probe) run of one page found; written to videos/probe/<id>/result.json. */
+export interface ProbeOutcome {
+  id: string;
+  ok: boolean;
+  secs: number;
+  checks: ProbeCheck[];
+  reply: string;
+  errorsOnScreen: string[];
+  consoleErrors: string[];
+  failedRequests: string[];
+  /** Why the run failed: action fail(), a thrown step, an app error or a failed checkpoint. */
+  error?: string;
+  warnings: string[];
+  /** The run stopped at the first failed checkpoint instead of finishing the action. */
+  endedEarly?: boolean;
+  /** UI timeline: `ui` events ({t, ui, text}), see core/ui-log.ts. */
+  ui?: Record<string, unknown>[];
+  /** Steps, missed steps and clicks ({t, kind, label | target}). */
+  steps?: Record<string, unknown>[];
+}
+
+export interface EngineOptions {
+  /** Probe mode: demo step only, no video, no human pacing (see probePage). */
+  fast?: boolean;
+  /** Fast mode only: show the browser (takes are always headed). */
+  headed?: boolean;
+  /** Fast mode only: cap on the page action in seconds (default 300). */
+  actionCapS?: number;
+}
+
+const PROBE_ERROR_TEXT = /error|failed|unable to|not found|exception|cannot|could not|invalid input/i;
+const PROBE_NOISE = /analytics|posthog|segment|sentry|favicon/i;
 
 /**
  * One line per distinct console error, for the result and the summary.
@@ -414,9 +496,15 @@ export class RecordingEngine {
    * unchanged. `shutdown()` closes it once the suite is done.
    */
   private browser?: Browser;
+  /** A page with `fakeMicWav` gets its own Chromium (fake mic flags); closed after that take. */
+  private micBrowser?: Browser;
 
-  constructor(rootDir: string) {
+  private readonly opts: EngineOptions;
+
+  constructor(rootDir: string, opts: EngineOptions = {}) {
     this.rootDir = rootDir;
+    this.opts = opts;
+    if (opts.fast) setFast(true);
     this.videosDir = join(rootDir, 'autorecorder', 'videos');
     this.tempVideoDir = join(this.videosDir, '.temp_chunks');
     if (!existsSync(this.videosDir)) {
@@ -427,6 +515,40 @@ export class RecordingEngine {
     }
   }
 
+  /** Chromium launch args + context permissions that feed `fakeMicWav` as the microphone. */
+  private micSetup(fakeMicWav?: string): { args: string[]; permissions: string[] } {
+    if (!fakeMicWav) return { args: [], permissions: [] };
+    const wav = isAbsolute(fakeMicWav) ? fakeMicWav : join(this.rootDir, 'autorecorder', fakeMicWav);
+    if (!existsSync(wav)) throw new Error(`fakeMicWav not found: ${wav}`);
+    return {
+      args: [
+        '--use-fake-ui-for-media-stream',
+        '--use-fake-device-for-media-stream',
+        `--use-file-for-fake-audio-capture=${wav.split('\\').join('/')}`,
+      ],
+      permissions: ['microphone'],
+    };
+  }
+
+  /** The shared browser, or a dedicated fake-mic one for a `fakeMicWav` page. */
+  private async browserFor(launchArgs: string[], headless: boolean, fakeMicWav?: string): Promise<Browser> {
+    await this.closeMicBrowser();
+    if (fakeMicWav) {
+      this.micBrowser = await chromium.launch({ headless, args: [...launchArgs, ...this.micSetup(fakeMicWav).args] });
+      return this.micBrowser;
+    }
+    if (!this.browser || !this.browser.isConnected()) {
+      this.browser = await chromium.launch({ headless, args: launchArgs });
+    }
+    return this.browser;
+  }
+
+  private async closeMicBrowser(): Promise<void> {
+    const b = this.micBrowser;
+    this.micBrowser = undefined;
+    if (b) await b.close().catch(() => {});
+  }
+
   /**
    * Launches the browser and opens a video-recording page.
    *
@@ -434,24 +556,19 @@ export class RecordingEngine {
    * identical launch flags, viewport and colour scheme — a terminal clip that
    * differed in any of those would cut against the rest of the suite.
    */
-  private async openStage(warmUrl?: string, docStorage?: Record<string, string>): Promise<{
+  private async openStage(warmUrl?: string, docStorage?: Record<string, string>, fakeMicWav?: string): Promise<{
     browser: Browser;
     context: BrowserContext;
     page: Page;
   }> {
-    if (!this.browser || !this.browser.isConnected()) {
-      this.browser = await chromium.launch({
-        headless: false,
-        args: [
-          '--start-maximized',
-          '--force-dark-mode',
-          '--background-color=#1e1e1e',
-        ],
-      });
-    }
-    const browser = this.browser;
+    const browser = await this.browserFor(
+      ['--start-maximized', '--force-dark-mode', '--background-color=#1e1e1e'],
+      false,
+      fakeMicWav,
+    );
 
     const context = await browser.newContext({
+      ...(fakeMicWav ? { permissions: this.micSetup(fakeMicWav).permissions } : {}),
       viewport: { width: 1920, height: 1080 },
       colorScheme: 'dark',
       recordVideo: {
@@ -531,7 +648,7 @@ export class RecordingEngine {
       try {
         if (existsSync(finalWebm)) unlinkSync(finalWebm);
         await video.saveAs(finalWebm);
-        saveTimeline(finalWebm.replace(/[.]webm$/, '.timeline.json'), baseFilename);
+        saveTimeline(finalWebm.replace(/[.]webm$/, '.timeline.json'), baseFilename, videoDurationS(finalWebm));
         await video.delete().catch(() => {});
         if (announceSuccess) {
           console.log(`\n🎥 [RECORDING SUCCESSFUL]: ${finalWebm}\n`);
@@ -610,6 +727,7 @@ export class RecordingEngine {
     const browser = this.browser;
     this.browser = undefined;
     if (browser) await browser.close().catch(() => {});
+    await this.closeMicBrowser();
   }
 
   /**
@@ -649,14 +767,17 @@ export class RecordingEngine {
       // Scrolling is the part that must wait: a hydration remount snaps the
       // page back to the top mid-scroll. Start the wait now and let the intro
       // play over it rather than stalling on a frozen frame.
-      const hydration = waitForHydration(page, 15000);
+      // The docs site no longer remounts <html> on hydration, so the old probe never fired and
+      // every take sat 15 s on a still cursor (2026-11-20). Wait instead until the page height
+      // stops changing (settled ~1 s), capped at 6 s.
+      const hydration = waitForDocSettled(page, 6000);
 
       // Crisp pause so viewer registers the doc title, then glide straight into reading
       await sleep(500);
       await humanGlide(page, 960, 380, 16);
 
       if (!(await hydration)) {
-        console.warn(`   ⚠️ Doc page hydration not observed within 15s; scrolling anyway.`);
+        console.warn(`   ⚠️ Doc page height still changing after 6s; scrolling anyway.`);
       }
 
       // Skim the whole page to the bottom in wheel bursts, so the clip shows
@@ -671,7 +792,9 @@ export class RecordingEngine {
         await humanScrollDown(page, 20000, 4500, { toBottom: true });
       }
       await pause(500);
-      const codeBox = await scrollDocCodeBlockIntoView(page);
+      // Error clips: the evidence highlight is the doc selection; a generic snippet drag first
+      // reads as a stray selection of the wrong block (review 2026-11-17).
+      const codeBox = evidence.length ? null : await scrollDocCodeBlockIntoView(page);
       if (codeBox) {
         // Select the snippet on the doc page with the cursor -- the same
         // gesture the IDE step makes on the project file a moment later, so
@@ -715,6 +838,37 @@ export class RecordingEngine {
    * Throws on failure: the IDE view is generated from local files, so a
    * failure here is a real defect in this repo, never a flaky-network excuse.
    */
+  /**
+   * Every page clip shows the installed versions (owner, 2026-11-24): append a
+   * VERSIONS.md tab (scrolled, never selected, no mark) unless the page already
+   * lists one. Found by walking up from each tab's folder to the repo root, so
+   * frontend/, my-copilot-app/ and the RN root copy all resolve. Missing (local
+   * runs before CI writes it) -> skipped with a log line.
+   */
+  private withVersionsTab(tabs: IdeTabConfig[]): IdeTabConfig[] {
+    if (tabs.some((t) => basename(t.filePath) === 'VERSIONS.md')) return tabs;
+    const seen = new Set<string>();
+    for (const t of tabs) {
+      let dir = dirname(t.filePath.split('\\').join('/'));
+      for (;;) {
+        const rel = dir === '.' || dir === '' ? 'VERSIONS.md' : `${dir}/VERSIONS.md`;
+        if (!seen.has(rel)) {
+          seen.add(rel);
+          const full = join(this.rootDir, rel);
+          if (existsSync(full)) {
+            const n = readFileSync(full, 'utf-8').split(/\r?\n/).length;
+            console.log(`   📋 Adding ${rel} tab (installed versions).`);
+            return [...tabs, { filePath: rel, startLine: 1, endLine: Math.max(1, Math.min(n, 20)), scrollOnly: true }];
+          }
+        }
+        if (dir === '.' || dir === '' || dir === '/') break;
+        dir = dirname(dir);
+      }
+    }
+    console.log('   ℹ️  No VERSIONS.md found (written in CI), versions tab skipped.');
+    return tabs;
+  }
+
   private async showIde(
     page: Page,
     tabs: IdeTabConfig[],
@@ -754,32 +908,43 @@ export class RecordingEngine {
         await sleep(idx > 0 && !opts.clickTabs ? 500 : 300);
       }
 
+      // Code the doc never gives (owner, 2026-11-25): every `ADDED:`-tagged block of the file, plus
+      // legacy `addedText` lines, each drag-selected under its own `added` mark and held until that
+      // mark's voice line has finished. `CHANGED:` / `HARNESS` lines are never selected.
+      const full = join(this.rootDir, tabs[idx].filePath);
+      const lines = tabs[idx].scrollOnly || !existsSync(full) ? [] : readFileSync(full, 'utf-8').split(/\r?\n/);
+      const { blocks, missing } = selectionsFor(lines, tabs[idx].addedText);
+      for (const bad of missing) console.warn(`   ⚠️  addedText not found in ${tabs[idx].filePath}: ${bad}`);
+      // A plain scroll for the doc's own code when the tab has added blocks (only they are selected)
+      // or when the range is (nearly) the whole file: a whole-file drag read as select-all.
+      const span = tabs[idx].endLine - tabs[idx].startLine + 1;
+      const wholeFile = lines.length > 12 && span >= 0.9 * lines.length;
+      const plain = Boolean(tabs[idx].scrollOnly) || blocks.length > 0 || wholeFile;
+
       // Scroll, then select the snippet by hand -- scoped to the active tab.
       await humanScrollCodeViewport(page, tabs[idx].startLine, idx);
-      const dragMs = await this.dragSelectSnippet(page, idx, tabs[idx].startLine, tabs[idx].endLine);
+      const dragMs = plain ? 0 : await this.dragSelectSnippet(page, idx, tabs[idx].startLine, tabs[idx].endLine);
       // The drag is time spent looking at the code, so it comes out of the
       // dwell rather than on top of it; the take stays the same length.
-      await pause(Math.max(600, opts.dwellMs - dragMs));
+      await pause(
+        tabs[idx].scrollOnly ? Math.max(3200, opts.dwellMs) : plain ? Math.max(1800, opts.dwellMs) : Math.max(600, opts.dwellMs - dragMs),
+      );
 
-      // Error clips: point at the line the tester added because the doc page
-      // did not give it. Found by its exact text, so a moved line never
-      // selects the wrong one; not found -> warn and skip (the take still films).
-      // One entry per added line (owner rule): a string or a list of strings.
-      const added = tabs[idx].addedText;
-      const wanted = added == null ? [] : Array.isArray(added) ? added : [added];
-      if (wanted.length) {
-        const full = join(this.rootDir, tabs[idx].filePath);
-        const lines = existsSync(full) ? readFileSync(full, 'utf-8').split(/\r?\n/) : [];
-        for (const bad of wanted) {
-          const n = lines.findIndex((l) => l.includes(bad)) + 1;
-          if (n > 0) {
-            await humanScrollCodeViewport(page, n, idx);
-            await this.dragSelectSnippet(page, idx, n, n);
-            await pause(between(1800, 2400));
-          } else {
-            console.warn(`   ⚠️  addedText not found in ${tabs[idx].filePath}: ${bad}`);
-          }
+      for (const b of blocks) {
+        // An ADDED block is selected only when the clip's script voices this `added#N` (a file shared
+        // by several pages carries other pages' blocks); legacy addedText lines always are.
+        const n = timelineMarks().filter((m) => m.label === 'added').length + 1;
+        if (!b.legacy && !voiceHasLine(`added#${n}`)) {
+          console.log(`   ↪️  ${basename(tabs[idx].filePath)}:${b.from} ADDED block not voiced (no added#${n} line): scrolled past`);
+          await humanScrollCodeViewport(page, b.from, idx);
+          await pause(900);
+          continue;
         }
+        await humanScrollCodeViewport(page, b.from, idx);
+        await voiceGate('added');
+        mark('added', `${basename(tabs[idx].filePath)}: ${b.text.slice(0, 100)}`);
+        await this.dragSelectSnippet(page, idx, b.from, b.to);
+        await sleep(Math.max(Math.round(between(1800, 2400)), voiceHoldMs('added')));
       }
     }
 
@@ -960,13 +1125,14 @@ export class RecordingEngine {
 
     const { browser, context, page } = await this.openStage(req.docUrl);
     setTimelinePage(req.id, req.docUrl);
-    setNotepadClip(this.rootDir, req.filename ?? req.id); // Notepad stays up for its voice-over
+    loadVoicePlan(this.rootDir, req.id, req.filename ?? req.id); // Notepad stays up for its voice-over
 
     try {
       // ----------------------------------------------------
       // STEP 1: THE DOC PAGE THIS FLOW IS EVIDENCE FOR
       // ----------------------------------------------------
       if (req.docUrl) {
+        await voiceGate('doc');
         mark('doc');
         const note = await this.showDocPage(
           page,
@@ -982,6 +1148,7 @@ export class RecordingEngine {
       // STEP 1b: THE CODE THE FINDING IS ABOUT
       // ----------------------------------------------------
       if (req.ideTabs?.length) {
+        await voiceGate('ide');
         mark('ide');
         console.log(`\n💻 Step 1b: Showing ${req.ideTabs.length} file(s) in VS Code...`);
         await this.showIde(page, req.ideTabs, PROJECT.frontendUrl, {
@@ -1014,6 +1181,7 @@ export class RecordingEngine {
       // ----------------------------------------------------
       if (req.notepad) {
         console.log(`\n📝 Step 3: Writing the finding in Notepad...`);
+        await voiceGate('notepad');
         mark('notepad');
         await openNotepad(page, req.notepad.filename);
         await typeInNotepad(page, req.notepad.body, { charDelayMs: req.notepad.charDelayMs });
@@ -1024,6 +1192,7 @@ export class RecordingEngine {
       recordError = `CLI replay failed: ${diagnoseError(e, 'cli-replay')}`;
       console.error(`❌ ${recordError}`);
     } finally {
+      await voiceTail().catch(() => {});
       finalSavedFilename = await this.closeStage(
         browser,
         context,
@@ -1042,7 +1211,148 @@ export class RecordingEngine {
     };
   }
 
+  /**
+   * Fast mode (probe): no doc page, IDE, terminal replay, Notepad or failure terminal, no video,
+   * no human pacing. Opens the demo like STEP 3 of a take and runs the page's own action, so
+   * every checkpoint() it makes runs. Stops when the action returns, at the first failed
+   * checkpoint, or at the cap. Writes videos/probe/<id>/final.png (+ failure.png) and result.json.
+   */
+  async probePage(config: PageRecordConfig): Promise<ProbeOutcome> {
+    const out = join(this.videosDir, 'probe', config.id);
+    mkdirSync(out, { recursive: true });
+    for (const f of ['failure.png', 'result.json']) rmSync(join(out, f), { force: true });
+    seedTake(config.id);
+    const started = Date.now();
+    const sec = (): number => Math.round((Date.now() - started) / 100) / 10;
+    const timeouts = timeoutsFor(config);
+    const capS = this.opts.actionCapS ?? 300;
+    const warnings: string[] = [];
+    const failures: string[] = [];
+    const ctx: ActionContext = {
+      warn: (m) => warnings.push(m),
+      fail: (m) => failures.push(m),
+      timeouts,
+    };
+    const result: ProbeOutcome = {
+      id: config.id, ok: false, secs: 0, checks: [], reply: '',
+      errorsOnScreen: [], consoleErrors: [], failedRequests: [], warnings,
+    };
+    const finish = (): ProbeOutcome => {
+      result.secs = sec();
+      writeFileSync(join(out, 'result.json'), JSON.stringify(result, null, 1));
+      return result;
+    };
+
+    let service: RunningService | undefined;
+    if (config.devServer) {
+      try {
+        service = await startService(
+          { warmUrl: config.demoUrl, port: Number(new URL(config.devServer.originUrl).port) || undefined, ...config.devServer },
+          { rootDir: this.rootDir, title: config.devServer.title },
+        );
+      } catch (e) {
+        result.error = `Dev server failed to start: ${e instanceof Error ? e.message : String(e)}`;
+        return finish();
+      }
+    }
+
+    const probeBrowser = await this.browserFor([], !this.opts.headed, config.fakeMicWav);
+    const context = await probeBrowser.newContext({
+      ...(config.fakeMicWav ? { permissions: this.micSetup(config.fakeMicWav).permissions } : {}),
+      viewport: { width: 1920, height: 1080 },
+      colorScheme: 'dark',
+    });
+    const page = await context.newPage();
+    startTimeline(page);
+    setTimelinePage(config.id, config.docUrl);
+    page.on('dialog', (d) => void d.accept().catch(() => {}));
+    page.on('response', (r) => {
+      if (r.status() >= 400) result.failedRequests.push(`${sec()}s ${r.status()} ${r.request().method()} ${r.url().slice(0, 160)}`);
+    });
+    page.on('requestfailed', (r) => {
+      result.failedRequests.push(`${sec()}s FAILED ${r.method()} ${r.url().slice(0, 160)} ${r.failure()?.errorText ?? ''}`);
+    });
+    const console_ = captureConsole(page);
+    let failShot = false;
+    let error: string | undefined;
+    let watch: ReturnType<typeof setInterval> | undefined;
+    try {
+      mark('demo');
+      followDemoColorScheme(page, config.demoUrl);
+      const response = await page.goto(config.demoUrl, { waitUntil: 'domcontentloaded', timeout: timeouts.demoNavMs });
+      const status = response?.status() ?? 0;
+      if (status >= 400 && !config.demoMayError) throw new Error(`Demo route returned HTTP ${status} (${config.demoUrl})`);
+      if (config.demoMayError) {
+        await page.waitForSelector(SELECTORS.chatReady, { state: 'visible', timeout: 15000 }).catch(() => {});
+      } else {
+        await page.waitForSelector(SELECTORS.chatReady, { state: 'visible', timeout: timeouts.chatReadyMs });
+        await dismissNextIssues(page);
+      }
+
+      await startUiLog(page);
+      setExpectUi(config.expectUi);
+      mark('action');
+      const action = executePageAction(page, config, this.rootDir, ctx).then(() => 'done' as const);
+      action.catch(() => {}); // may still be running when the probe ends early
+      const failedCheck = new Promise<'check'>((res) => {
+        watch = setInterval(() => {
+          if (timelineCheckpoints().some((c) => !c.ok)) res('check');
+        }, 250);
+      });
+      const cap = new Promise<'cap'>((res) => setTimeout(() => res('cap'), capS * 1000).unref());
+      const how = await Promise.race([action, failedCheck, cap]);
+      if (how === 'check') {
+        result.endedEarly = true;
+        failShot = true;
+        await page.screenshot({ path: join(out, 'failure.png') }).catch(() => {});
+      } else if (how === 'cap') {
+        failures.push(`action did not finish within ${capS}s`);
+      }
+      if (failures.length) error = failures.join('; ');
+    } catch (e) {
+      error = `Demo step failed: ${diagnoseError(e, config.demoUrl)}`;
+    } finally {
+      if (watch) clearInterval(watch);
+    }
+
+    await checkExpectUi(page, 'end').catch(() => {});
+    const breaking = distinctErrors(breakingErrors(console_.entries));
+    if (!error && breaking.length) error = `The app threw (${breaking.length} distinct error(s)), first: ${breaking[0]}`;
+    result.consoleErrors = distinctErrors(console_.entries).slice(0, 40);
+    console_.stop();
+
+    await page.screenshot({ path: join(out, 'final.png') }).catch(() => {});
+    const replies: string[] = await page
+      .locator(SELECTORS.assistantMessage)
+      .evaluateAll((els) => els.map((e) => ((e as HTMLElement).innerText || '').trim()).filter(Boolean))
+      .catch(() => []);
+    result.reply = (replies[replies.length - 1] ?? '').slice(0, 2000);
+    const body: string = await page.locator('body').innerText().catch(() => '');
+    result.errorsOnScreen = [...new Set(body.split('\n').map((l) => l.trim()).filter((l) => l.length < 300 && PROBE_ERROR_TEXT.test(l)))].slice(0, 20);
+
+    await endTimeline().catch(() => {}); // settles outstanding checkpoints
+    result.checks = timelineCheckpoints().map(({ label, expect, observed, ok }) => ({ label, expect, observed, ok }));
+    // Key moments (owner, 2026-11-25): the UI timeline, steps and clicks (t from the probe's start).
+    const evs = timelineEvents();
+    result.ui = evs.filter((e) => e.kind === 'ui').map(({ kind: _k, ...rest }) => rest);
+    result.steps = evs.filter((e) => e.kind === 'step' || e.kind === 'step-missing' || e.kind === 'click').map((e) => ({ ...e }));
+    const badCheck = result.checks.find((c) => !c.ok);
+    if (!error && badCheck) error = `checkpoint failed: ${badCheck.label} (expected ${badCheck.expect}, saw ${badCheck.observed ?? 'nothing'})`;
+    if (error && !failShot) await page.screenshot({ path: join(out, 'failure.png') }).catch(() => {});
+    result.failedRequests = result.failedRequests.filter((f) => !PROBE_NOISE.test(f)).slice(0, 40);
+    result.error = error?.replace(/\u001b\[[0-9;]*m/g, ''); // no terminal colour codes in json
+    result.ok = !error;
+
+    await context.close().catch(() => {});
+    if (service) await service.stop().catch(() => {});
+    return finish();
+  }
+
   async recordPage(config: PageRecordConfig): Promise<RecordResult> {
+    if (this.opts.fast) {
+      const r = await this.probePage(config);
+      return { success: r.ok, filename: '', error: r.error, warnings: r.warnings, consoleErrors: r.consoleErrors };
+    }
     console.log(`\n======================================================`);
     console.log(`🎬 RECORDING: ${config.name} (${config.id})`);
     console.log(`======================================================`);
@@ -1115,9 +1425,9 @@ export class RecordingEngine {
       }
     }
 
-    const { browser, context, page } = await this.openStage(config.docUrl, config.docStorage);
+    const { browser, context, page } = await this.openStage(config.docUrl, config.docStorage, config.fakeMicWav);
     setTimelinePage(config.id, config.docUrl);
-    setNotepadClip(this.rootDir, config.filename ?? config.id); // Notepad stays up for its voice-over
+    loadVoicePlan(this.rootDir, config.id, config.filename ?? config.id); // Notepad stays up for its voice-over
 
     // Console errors, page errors and failed backend requests, kept rather than
     // printed and forgotten. They go on the result so the summary and the
@@ -1144,6 +1454,7 @@ export class RecordingEngine {
       // take is done -- and the taskbar click into VS Code is skipped, since
       // there is no VS Code segment to click into.
       if (config.docOnly) {
+        await voiceGate('doc');
         mark('doc');
         const docNote = await this.showDocPage(page, config.docUrl, 'chrome', timeouts);
         if (docNote) warnings.push(docNote);
@@ -1160,6 +1471,8 @@ export class RecordingEngine {
         throw new DocOnlyDone();
       }
 
+      await voiceGate('doc');
+
       mark('doc');
       const docNote = await this.showDocPage(page, config.docUrl, 'vscode', timeouts, docEvidenceFor(config.id, config.findingEvidence));
       if (docNote) warnings.push(docNote);
@@ -1167,6 +1480,7 @@ export class RecordingEngine {
       // ----------------------------------------------------
       // STEP 2: SHOW PROJECT CODE IN VS CODE IDE WITH SNIPPET SELECTION
       // ----------------------------------------------------
+      await voiceGate('ide');
       mark('ide');
       const hasExtraTabs = Boolean(config.extraTabs && config.extraTabs.length > 0);
       console.log(
@@ -1175,10 +1489,10 @@ export class RecordingEngine {
       try {
         await this.showIde(
           page,
-          [
+          this.withVersionsTab([
             { filePath: config.ideFile, startLine: config.startLine, endLine: config.endLine, addedText: config.ideAddedText },
             ...(config.extraTabs ?? []),
-          ],
+          ]),
           config.demoUrl,
           { dwellMs: hasExtraTabs ? 1500 : 1800, clickTabs: true },
         );
@@ -1226,6 +1540,7 @@ export class RecordingEngine {
       // ----------------------------------------------------
       // STEP 3: FRONTEND DEMO PAGE & TAILORED ACTION EXECUTION
       // ----------------------------------------------------
+      await voiceGate('demo');
       mark('demo');
       console.log(`\n🚀 Step 3: Opening Demo (${config.demoUrl})...`);
       console_ = captureConsole(page);
@@ -1301,8 +1616,11 @@ export class RecordingEngine {
         }
 
         // Dispatch specific demo actions
+        await startUiLog(page);
+        setExpectUi(config.expectUi);
         mark('action');
         await executePageAction(page, config, this.rootDir, ctx);
+        await checkExpectUi(page, 'end');
 
         if (actionFailures.length > 0) {
           throw new Error(actionFailures.join('; '));
@@ -1311,6 +1629,7 @@ export class RecordingEngine {
         console.log(`✅ Demo execution completed for ${config.id}.`);
         await pause(1500);
       } catch (e) {
+        await checkExpectUi(page, 'end').catch(() => {}); // no-op when the action already ended
         const msg = `Demo step failed: ${diagnoseError(e, config.demoUrl)}`;
         fail(msg);
         console.error(`\n❌ [Demo Failure on ${config.id}]:\n${msg}\n`);
@@ -1342,6 +1661,7 @@ export class RecordingEngine {
       // failure-terminal.ts). The diagnosed error, the browser console and the
       // log slices go to videos/logs/<id>.error.log. Never lets an evidence
       // problem hide the original failure.
+      await voiceTail().catch(() => {}); // the last line (e.g. a level-2 demo ending) plays out
       if (recordError) {
         mark('failure', recordError.slice(0, 160));
         await this.showFailureEvidence(page, config.id, recordError, console_?.entries ?? [], logSources, logsDir);

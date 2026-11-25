@@ -23,27 +23,27 @@ Agents may (owner, 2026-11-13): create both repos above, set the main repo's CI 
 ## A. New framework (no harness yet)
 
 1. **Scaffold.** New folder `1-frameworks/<fw>/<ui>/`, copied from the closest existing repo with the same frontend (React → `google-adk/react`, Vue → `google-adk/vue`, Angular → `ag2/angular`). Free ports (never 3000/8000). `bash 2-shared/qa-kit/sync.sh <fw>/<ui>`. Crawl the docs section's sidebar plus in-content links ([QA-RULES.md](QA-RULES.md) §9), one route per page, doc code verbatim, HARNESS edits only. Parallel agents (Opus low, balanced: ~3) may build page groups once the quickstart base runs; one agent owns `assignment.json`, `FINDINGS.md`, servers and commits.
-2. **Test with the quick demo (probe), never with full recordings.** `npx tsx ../.qa/tools/probe.mts <ids>` (headless). Look at every `final.png`, the 5 s screenshots and `result.json`. Failing pages: 3 probes.
+2. **Test with the quick demo (probe), never with full recordings.** `npx tsx ../.qa/tools/probe.mts <ids>` (headless). Look at every `final.png`, the 5 s screenshots and `result.json`. Working pages: 1 probe; failing pages: 2 probes (owner 2026-11-19).
 3. **Write everything from the probe evidence:** statuses (§8/§8a, team doc as anchor, `quickstartBlocked` if §8b), `FINDINGS.md`, `FINDING_EVIDENCE` (checked on the rendered page), Notepad notes, narration scripts and their audio (`narrate.py tts`, local only).
 4. **Local filming only for diagnosis:** a page whose probe is unclear, flaky, or keeps turning out wrong may get one local `npm run record -- <id>` take to check its wiring. No local filming of the whole framework.
 5. **GitHub:** create the main repo, set its secrets, push. Adapt `.github/workflows/daily.yml` (ports, start commands). The first run films every page, `quickstartBlocked` or not.
 6. **CI films every page:** `gh workflow run daily.yml -R MMMustafakamran/<repo> -f scope=all`. Download the run to `3-output/<date>/runs/<repo>/r<runid>`.
-7. **Review:** Haiku agents review every clip ([REVIEW.md](REVIEW.md)), 5 per agent.
-8. **Fix and refilm what the review flags:** wrong status or finding → probe, then fix the status, finding, evidence, note and narration. Bad take → fix the recorder. Refilm the flagged pages (CI re-dispatch with `-f pages=<ids>`; a local take is fine for a page that keeps failing in CI). Review the new takes again. At most 3 rounds, then report what is still bad.
+7. **Review:** first `python 2-shared/qa-kit/review/day.py 3-output/<date>` (one sheet + one card per clip, `batches.json`; owner, 2026-11-24), then Haiku agents review every clip ([REVIEW.md](REVIEW.md) §10, `qa-kit/review/HAIKU-BRIEF.md`), 5 packets per agent. The supervisor doesn't read packets.
+8. **Fix and refilm what the review flags:** wrong status or finding → probe, then fix the status, finding, evidence, note and narration. Bad take → fix the recorder. Refilm the flagged pages (CI re-dispatch with `-f pages=<ids>`; a local take is fine for a page that keeps failing in CI). Every refilmed take gets its own packet + Haiku review before upload, and a status change needs 2/2 agreeing runs (owner, 2026-11-24). At most 3 rounds, then report what is still bad.
 9. **Upload** every final clip to Loom (❌ narrated mp4, ✅ webm), write the links into `assignment.json` (`links[].loom`, `links[].filmed` = date), commit, push.
 10. **Google Doc:** `build.py` → HTML ([REPORT.md](REPORT.md)) → a **new** Google Doc for the day (see REPORT.md §0). Then create the peer repo (see *Two GitHub repos* above).
 11. **Report to the owner:** per page status, new findings, new big bugs (team ✅ but ours ❌), Loom count, doc link, open problems.
 
 ## B. Testing day (existing framework)
 
-1. **Trigger CI** for each assigned repo: `gh workflow run daily.yml -R MMMustafakamran/<repo>` (default `scope=auto`, drift on, latest versions). Never `ignore_drift` or `use_lockfile` for a normal day ([DRIFT.md](DRIFT.md) §1).
+1. **Probe first, in CI (owner, 2026-11-18):** `gh workflow run daily.yml -R MMMustafakamran/<repo> -f mode=probe` for every assigned repo at once (every page, held pages too: 1 run per page, a page that fails gets a 2nd run; owner 2026-11-19). Read `probe-summary.md` (run summary / `probe-<date>` artifact) and decide statuses and findings: 1 ok run = working, 2/2 failed = failing, 1 of 2 = flaky (probe again). Then **trigger the record run** per repo: `gh workflow run daily.yml -R MMMustafakamran/<repo>` (default `mode=record`, `scope=auto`, drift on, latest versions): it films ❌/⚠️ pages, pages whose status changed (`-f pages=<ids>` if `auto` misses them) and ✅ pages older than 4 days. Never `ignore_drift` or `use_lockfile` for a normal day ([DRIFT.md](DRIFT.md) §1).
 2. **What CI films (`scope=auto`):**
    | Situation | Filmed |
    |---|---|
    | CopilotKit version changed since the committed lockfile | **every page** (✅ ⚠️ ❌) |
    | No version change | ❌ and ⚠️ pages, **plus every ✅ page whose last clip (`links[].filmed`) is 4 or more days old**: working pages never go more than 4–5 days without a new clip |
    | Any page with doc drift | **held** (not filmed) until step 3 |
-   | `quickstartBlocked` repo | only the quickstart ([QA-RULES.md](QA-RULES.md) §8b) |
+   | `quickstartBlocked` repo | every page, same as any repo (owner, 2026-11-18; [QA-RULES.md](QA-RULES.md) §8b) |
    CI installs npm `latest` CopilotKit / AG-UI and shows it in `VERSIONS.md` in the Quickstart IDE segment.
 3. **Apply drift first.** Read `drift/drift.md` and `versions.md` from the run. For every held page, working pages too: apply the doc change to the harness verbatim ([DRIFT.md](DRIFT.md) §3), probe, update status/finding if the result changed, `drift.mjs --sync=<docPath>`, commit, push, then film just those pages: `-f pages=<ids>`.
 4. **Download** that day's run(s) only, never an older run.

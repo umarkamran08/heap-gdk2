@@ -1,6 +1,8 @@
 import { type Page } from 'playwright';
 import { beat, between, chance, jitter, pause, rand, sleep } from './human';
-import { logAction } from '../timeline';
+import { currentSegment, keyframe, logAction, logMoment } from '../timeline';
+import { checkExpectUi, clickTargetAt } from '../ui-log';
+import { isFast } from '../fast';
 
 export { beat, sleep };
 
@@ -108,6 +110,11 @@ export async function humanGlide(
   targetY: number,
   customSteps?: number,
 ): Promise<void> {
+  if (isFast()) {
+    await page.mouse.move(targetX, targetY);
+    setGlobalCursorPos(targetX, targetY);
+    return;
+  }
   const currentPos = (await page.evaluate(`
     (function() {
       var c = document.getElementById('playwright-virtual-mouse');
@@ -158,7 +165,25 @@ export async function humanGlide(
  * The beat before the press varies: a hand hovers for a moment before it
  * commits, and not for the same moment every time.
  */
-export async function humanClick(page: Page): Promise<void> {
+export async function humanClick(page: Page, opts: { log?: boolean } = {}): Promise<void> {
+  // Demo clicks are key moments (owner, 2026-11-25): what was clicked, a frame just before and one
+  // ~0.6 s after. Doc, IDE-tab and taskbar clicks are not logged, nor the composer clicks of
+  // sendPrompt (`log: false`; its `prompt-sent` step covers them).
+  const demo = currentSegment() === 'demo' && opts.log !== false;
+  let what = '';
+  if (demo) {
+    await checkExpectUi(page, 'click'); // UI that the click is about to remove (interrupt buttons)
+    const { x, y } = getGlobalCursorPos();
+    what = await clickTargetAt(page, x, y);
+    const tag = (what.split(': ')[1] ?? what).replace(/[^a-zA-Z0-9]+/g, '-').slice(0, 24) || 'click';
+    logMoment('click', { target: what || '(unknown)' }, isFast() ? undefined : `before-${tag}`);
+    if (!isFast()) keyframe(`click-after-${tag}`, 800);
+  }
+  if (isFast()) {
+    await page.mouse.down();
+    await page.mouse.up();
+    return;
+  }
   await sleep(between(40, 160));
 
   await page.evaluate(`
@@ -189,6 +214,7 @@ export async function humanClick(page: Page): Promise<void> {
  * following text as it arrives.
  */
 export async function idleNudge(page: Page, driftY = 0): Promise<void> {
+  if (isFast()) return;
   const { x, y } = getGlobalCursorPos();
   const nx = Math.min(1900, Math.max(20, x + between(-14, 14)));
   const ny = Math.min(1020, Math.max(20, y + between(-8, 8) + driftY));
@@ -214,17 +240,35 @@ export async function humanScrollDown(
   durationMs: number = 3200,
   opts: { toBottom?: boolean } = {},
 ): Promise<void> {
+  if (isFast()) {
+    await page.mouse.wheel(0, totalPixels).catch(() => {});
+    return;
+  }
   // Resolve the scroller once and stash it, so every tick moves the same element.
   const actualTarget = (await page
     .evaluate(({ requestedPixels, toBottom }) => {
-      const candidates = [
+      // Docs renamed their layout id (nd-docs-layout -> fd-spacious-layout, 2026-11). Try the
+      // known ids, then fall back to the tallest element that actually scrolls, so a rename
+      // never again leaves the skim inching 300 px at a time.
+      // (No named inner functions here: tsx adds a __name helper the page doesn't have.)
+      let nested: HTMLElement | undefined;
+      for (const el of [
+        document.getElementById('fd-spacious-layout'),
         document.getElementById('nd-docs-layout'),
         document.querySelector('main'),
         document.querySelector('article'),
-      ];
-      const nested = candidates.find(
-        (el) => el instanceof HTMLElement && el.scrollHeight > el.clientHeight + 40,
-      ) as HTMLElement | undefined;
+      ]) {
+        if (el instanceof HTMLElement && el.scrollHeight > el.clientHeight + 40
+          && /auto|scroll|overlay/.test(getComputedStyle(el).overflowY)) { nested = el; break; }
+      }
+      if (!nested) {
+        let best = 0;
+        for (const el of Array.from(document.querySelectorAll('body *'))) {
+          if (!(el instanceof HTMLElement) || el.clientHeight < window.innerHeight * 0.5) continue;
+          const room = el.scrollHeight - el.clientHeight;
+          if (room > 40 && room > best && /auto|scroll|overlay/.test(getComputedStyle(el).overflowY)) { best = room; nested = el; }
+        }
+      }
 
       (window as any).__autorecordScroller = nested ?? null;
 
